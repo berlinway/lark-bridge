@@ -1,0 +1,68 @@
+# lark-bridge 设计
+
+日期：2026-11-29
+
+## 目标
+
+给 Orca Bot 补上飞书通道，和 Orca 的 Slack 集成同一个模型：
+
+```
+飞书 thread ──1:1── Orca bot chat（= 一个持续的 session）
+```
+
+- 飞书里新开一个 thread → 给目标 Bot 新开一个 chat。
+- 同一 thread 里继续发 → 发进同一个 chat，上下文延续。
+- Bot 的回答 → 回到这个飞书 thread 的状态卡片里。
+
+## 已验证的 Orca 接口（2026-11-29 实测）
+
+| 用途 | 命令 | 备注 |
+|---|---|---|
+| 新开 chat | `orca orchestration send --from lark-bridge --to bot:<name> --chat new --type handoff --subject S --body B --json` | 返回值**不含** chat id |
+| 找新 chat 的 id | `orca bot chats --bot <name> --json` | 用 subject 里的唯一标记 `[lb:<id>]` 匹配 `lastAsked` |
+| 续聊 | 同上，`--chat <chat_id>` | 实测上下文保留 |
+| 状态 | `orca agent list --json` | chat id == `orcaSessionId`，`state` 为 working/done |
+| 读回答 | `orca agent read <id> --limit N --json` | 取最后一条带标记的 user 消息之后的 assistant 消息 |
+
+守护进程不在 Orca 终端里，必须带 `--from lark-bridge`，否则报 `no_active_sender_terminal`。
+
+## 模块
+
+| 文件 | 职责 |
+|---|---|
+| `config.py` | 读 `config.toml` + `.env` |
+| `lark_client.py` | 飞书长连接收消息、发/改卡片、表情；从 larkclaw 移植 |
+| `cards.py` | 拼卡片 JSON（排队中 / 运行中 / 完成 / 出错） |
+| `orca.py` | 包一层 `orca` CLI，只返回结构化数据 |
+| `store.py` | SQLite：飞书 thread ↔ bot chat |
+| `relay.py` | 核心：鉴权、路由、并发控制、跑一轮、刷卡片 |
+| `main.py` | 组装、启动 |
+
+## thread 的定义
+
+thread key = 消息的 `root_id`，没有则用自己的 `message_id`。
+Bot 的卡片以 `reply_in_thread` 回复首条消息，用户在话题里继续说，`root_id` 就指回首条消息。
+
+## 路由
+
+- `config.toml` 里 `[chats]` 把飞书 `chat_id` 映射到 bot 名，没映射的用 `default_bot`。
+- 群聊只在 @ 机器人时响应。
+
+## 限制与保护
+
+- **白名单**：只有 `allowed_users` 里的 open_id 能唤醒 Bot。不在名单里的人会收到自己的 open_id，方便加进配置。
+- **全局并发上限** `max_concurrent`（默认 4），超出排队，卡片显示「排队中，前面还有 N 个」。
+- **同一 thread 串行**：上一轮没结束，新消息排在后面。
+- **卡片刷新节流**：同一张卡片最少间隔 `card_update_interval` 秒（默认 1.5s）。
+- **单轮超时** `turn_timeout`（默认 30 分钟）：卡片标记超时，Orca 里的 session 不动。
+- **闲置过期** `idle_expire_hours`（默认 24h）：thread 超过这个时间没消息，下一条消息新开 chat。
+- Orca 不在线 / CLI 报错：错误写进卡片。
+
+## 不在 MVP
+
+`lark-bridge reply`（Bot 主动发进度/按钮/文件）、图片和文件消息、审批、主动关闭 Orca chat（CLI 暂无此命令）、额度耗尽的专门识别。
+
+## 测试
+
+- 单元测试：store、路由、orca 输出解析、relay（假的 orca 和 lark）。
+- 手动端到端：飞书里给机器人发「你好」，确认 Bot 回复，并在同一话题里追问。

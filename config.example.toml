@@ -1,0 +1,19 @@
+# Orca bot that handles chats with no entry in [chats]
+default_bot = "relay-ops"
+
+# Lark open_ids allowed to wake bots. A stranger gets a card with their open_id.
+allowed_users = ["ou_xxx"]
+
+max_concurrent = 4          # Orca sessions running at once; the rest queue
+turn_timeout = 1800         # seconds before a turn's card is marked timed out
+idle_expire_hours = 24      # thread idle this long -> next message opens a new chat
+card_update_interval = 1.5  # min seconds between patches of one card
+poll_interval = 2.0         # seconds between Orca status polls
+orca_bin = "/Applications/Orca.app/Contents/Resources/bin/orca"
+db_path = "lark-bridge.db"
+
+[chats]   # Lark chat_id -> Orca bot name
+# "oc_xxx" = "relay-ops"
+
+[users]   # open_id -> display name shown to the bot
+# "ou_xxx" = "Eliot"

@@ -8,7 +8,7 @@ import os
 import signal
 from pathlib import Path
 
-from lark_bridge import ws_hub
+from lark_bridge import media, ws_hub
 from lark_bridge.config import load
 from lark_bridge.lark_client import LarkClient
 from lark_bridge.orca import OrcaClient, OrcaError
@@ -36,6 +36,7 @@ async def main() -> None:
     relay = Relay(cfg, larks, orca, Store(cfg.db_path))
     ws_clients = {name: await lark.prepare(relay.handle) for name, lark in larks.items()}
     ws_hub.start(ws_clients)
+    prune_task = asyncio.create_task(media.prune_forever(Path(cfg.media_dir), cfg.media_retention_days))
     logger.info("lark-bridge up: %s; max_concurrent=%d",
                 ", ".join(f"{b.name}->{b.orca_bot}" for b in cfg.bots), cfg.max_concurrent)
 
@@ -44,6 +45,7 @@ async def main() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
     await stop.wait()
+    prune_task.cancel()
     logger.info("lark-bridge stopping")
 
 

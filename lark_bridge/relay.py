@@ -103,6 +103,9 @@ class Relay:
         self._slots = asyncio.Semaphore(cfg.max_concurrent)
         self._thread_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._waiting = 0
+        # Threads whose first turn is still opening a chat (not in the store yet), so an
+        # un-@'d follow-up sent right after the opening @ isn't mistaken for chatter.
+        self._pending: dict[str, int] = defaultdict(int)
 
     async def handle(self, msg: Incoming) -> None:
         try:
@@ -111,9 +114,6 @@ class Relay:
             logger.exception("unhandled error for message %s", msg.message_id)
 
     async def _handle(self, msg: Incoming) -> None:
-        if not self.store.first_time(f"{msg.binding}:{msg.message_id}", now=self._clock()):
-            logger.info("[%s] duplicate event for %s, skipped", msg.binding, msg.message_id)
-            return
         binding = self.cfg.binding(msg.binding)
         lark = self.larks[msg.binding]
         bot = binding.bot_for(msg.chat_id)
@@ -121,8 +121,13 @@ class Relay:
         if not msg.mentioned:
             # Group message without an @: only follow-ups in a thread this bot is already in,
             # like Orca's Slack bots. Anything else is chatter between people; stay silent.
-            if not (allowed and self._active_row(msg, bot)):
+            in_thread = self._pending.get(_store_key(msg)) or self._active_row(msg, bot)
+            if not (allowed and in_thread):
                 return
+        # Dedup only messages we act on, so group chatter never touches SQLite.
+        if not self.store.first_time(f"{msg.binding}:{msg.message_id}", now=self._clock()):
+            logger.info("[%s] duplicate event for %s, skipped", msg.binding, msg.message_id)
+            return
         if not allowed:
             await lark.reply_card(
                 msg.message_id,
@@ -136,16 +141,23 @@ class Relay:
         card_id = await lark.reply_card(msg.message_id, cards.build("queued", bot, note))
         card = CardUpdater(lark, card_id, self.cfg.card_update_interval, self._clock)
 
-        async with self._thread_locks[_store_key(msg)]:
-            self._waiting += 1
-            try:
-                await self._slots.acquire()
-            finally:
-                self._waiting -= 1
-            try:
-                await self._run_turn(msg, bot, card)
-            finally:
-                self._slots.release()
+        key = _store_key(msg)
+        self._pending[key] += 1
+        try:
+            async with self._thread_locks[key]:
+                self._waiting += 1
+                try:
+                    await self._slots.acquire()
+                finally:
+                    self._waiting -= 1
+                try:
+                    await self._run_turn(msg, bot, card)
+                finally:
+                    self._slots.release()
+        finally:
+            self._pending[key] -= 1
+            if not self._pending[key]:
+                del self._pending[key]
 
     async def _run_turn(self, msg: Incoming, bot: str, card: CardUpdater) -> None:
         started = self._clock()
@@ -183,9 +195,13 @@ class Relay:
 
     def _active_row(self, msg: Incoming, bot: str):
         row = self.store.get(_store_key(msg))
-        if row and row.bot == bot and self._clock() - row.updated_at < self.cfg.idle_expire_hours * 3600:
-            return row
-        return None
+        if not row or row.bot != bot:
+            return None
+        ttl = self.cfg.idle_expire_hours
+        if ttl > 0 and self._clock() - row.updated_at >= ttl * 3600:
+            return None
+        # A chat closed in Orca is handled in _deliver: the follow-up fails and a new chat opens.
+        return row
 
     async def _gather_inputs(self, msg: Incoming, card: CardUpdater, bot: str):
         lark = self.larks[msg.binding]

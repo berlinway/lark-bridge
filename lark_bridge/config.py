@@ -40,12 +40,13 @@ class Config:
     users: dict[str, str] = field(default_factory=dict)  # open_id -> display name
     max_concurrent: int = 4  # global across all bots
     turn_timeout: float = 1800
-    idle_expire_hours: float = 24
+    idle_expire_hours: float = 0  # <= 0: threads never expire (a closed Orca chat still reopens)
     card_update_interval: float = 1.5
     poll_interval: float = 2.0
     orca_bin: str = "/Applications/Orca.app/Contents/Resources/bin/orca"
     db_path: str = "lark-bridge.db"
     media_dir: str = "media"  # downloaded Lark images/files, per bot and message
+    media_retention_days: float = 7  # delete downloads older than this; <= 0 keeps them
 
     def binding(self, name: str) -> BotBinding:
         for b in self.bots:
@@ -59,7 +60,7 @@ class Config:
 
 
 _SCALARS = {"allowed_users", "users", "max_concurrent", "turn_timeout", "idle_expire_hours",
-            "card_update_interval", "poll_interval", "orca_bin", "db_path", "media_dir"}
+            "card_update_interval", "poll_interval", "orca_bin", "db_path", "media_dir", "media_retention_days"}
 
 
 def _load_dotenv(path: Path) -> None:

@@ -84,3 +84,10 @@ Bot 的卡片以 `reply_in_thread` 回复首条消息，用户在话题里继续
 - **Faster event handling:** the ws callback now only parses the message. Fetching the quoted message and downloading attachments happen asynchronously in the relay, so the callback returns quickly and Lark has fewer reasons to re-send.
 - **SDK:** `lark-oapi` 1.5.3 → 1.9.0 (latest stable). The ws client internals `ws_hub` relies on (module-level `loop`, `_connect`, `_ping_loop`, `_reconnect`, `_disconnect`, `_auto_reconnect`) are unchanged, and two connections in one process were verified to work. 2.0 is still a dev pre-release and is skipped.
 - Missing `bot:info` is now logged as ERROR at startup, with instructions to fix it.
+
+## Addendum 2026-11-30 (2): small fixes
+
+- **Threads don't expire:** `idle_expire_hours` now defaults to 0, and <= 0 means threads never expire (same as Slack). If the Orca chat has actually been closed, the follow-up fails in `_deliver`, a new chat opens automatically, and the thread mapping is updated.
+- **Follow-ups while a group thread is just starting:** the first message that @s the bot registers in memory in `_pending`, and is removed when the turn ends. An un-@'d follow-up from an allowlisted user that arrives while the chat is still being opened is let through because of `_pending`. It then waits on the thread lock, and once the first message has saved its mapping, it goes into the same chat.
+- **Group chatter doesn't touch SQLite:** `store.first_time()` moved after the "no @ and not an active thread, so ignore silently" check.
+- **media/ cleanup:** `media_retention_days` (default 7; <= 0 keeps everything). Runs at startup and every 6 hours. Deletes files by mtime, then removes empty folders.

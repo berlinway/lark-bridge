@@ -50,8 +50,8 @@ The concurrency cap `max_concurrent` applies across all bots.
 ## Usage
 
 - **Private chat:** send a message, and the bot answers inside a thread on it. Reply in that thread to keep the conversation going.
-- **Group chat:** @ the Lark bot you want to start a thread. **Follow-ups in that thread don't need an @**, the same as Slack bots in Orca. If several Lark bots are in the same group, each runs its own threads and sessions, independent of the others.
-- **Images / files / voice / video:** the bridge downloads them to `media/<bot>/<message_id>/` and puts the local paths in the message, so the bot opens them directly (Claude can read images). Images inside rich-text posts are supported too.
+- **Group chat:** @ the Lark bot you want to start a thread. **Follow-ups in that thread don't need an @**, the same as Slack bots in Orca. Threads don't expire by default (`idle_expire_hours = 0`). If several Lark bots are in the same group, each runs its own threads and sessions, independent of the others.
+- **Images / files / voice / video:** the bridge downloads them to `media/<bot>/<message_id>/` and puts the local paths in the message, so the bot opens them directly (Claude can read images). Images inside rich-text posts are supported too. Downloads are deleted after 7 days by default (`media_retention_days`).
 - **Lark re-sending an event** doesn't make the bot run the same turn twice (processed message_ids are recorded in SQLite).
 - **Not on the allowlist:** you get a card showing your open_id. Add it to `allowed_users` and restart.
 

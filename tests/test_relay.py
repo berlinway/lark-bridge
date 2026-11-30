@@ -80,7 +80,11 @@ class FakeOrca:
         self.pending[chat] = self.delay
         self.last_new = chat
 
+    find_delay = 0  # event-loop yields before the new chat "shows up"
+
     async def find_new_chat(self, bot, token):
+        for _ in range(self.find_delay):
+            await asyncio.sleep(0)
         for chat, es in self.entries.items():
             if any(token in e["text"] for e in es):
                 return chat
@@ -320,3 +324,29 @@ async def test_quoted_message_is_fetched_and_passed(tmp_path):
     relay, _, orca, _ = make(tmp_path)
     await relay.handle(msg("om_2", quote_parent_id="om_0"))
     assert "> quoted text of om_0" in orca.sends[0][3]
+
+
+async def test_threads_never_expire_by_default(tmp_path):
+    relay, _, orca, clock = make(tmp_path)
+    await relay.handle(msg("om_1"))
+    clock.t += 365 * 86400
+    await relay.handle(msg("om_2", thread="om_1"))
+    assert [s[1] for s in orca.sends] == ["new", "chat1"]
+
+
+async def test_unmentioned_followup_while_first_chat_is_opening_is_not_dropped(tmp_path):
+    orca = FakeOrca()
+    orca.find_delay = 20
+    relay, _, orca, _ = make(tmp_path, orca=orca)
+    first = asyncio.create_task(relay.handle(msg("om_1", group=True)))
+    await asyncio.sleep(0)  # first turn is now opening its chat, nothing in the store yet
+    await relay.handle(msg("om_2", thread="om_1", group=True, mentioned=False, text="补充一句"))
+    await first
+    assert [s[1] for s in orca.sends] == ["new", "chat1"]
+
+
+async def test_group_chatter_is_not_written_to_sqlite(tmp_path):
+    relay, _, _, _ = make(tmp_path)
+    await relay.handle(msg("om_1", group=True, mentioned=False))
+    count = relay.store._db.execute("SELECT COUNT(*) FROM seen").fetchone()[0]
+    assert count == 0

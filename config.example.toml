@@ -5,12 +5,13 @@ allowed_users = ["ou_xxx"]
 
 max_concurrent = 4          # Orca sessions running at once, across ALL bots; the rest queue
 turn_timeout = 1800         # seconds before a turn's card is marked timed out
-idle_expire_hours = 24      # thread idle this long -> next message opens a new chat
+idle_expire_hours = 0       # 0 = threads never expire; N = idle N hours -> next message opens a new chat
 card_update_interval = 1.5  # min seconds between patches of one card
 poll_interval = 2.0         # seconds between Orca status polls
 orca_bin = "/Applications/Orca.app/Contents/Resources/bin/orca"
 db_path = "lark-bridge.db"
 media_dir = "media"         # downloaded Lark images/files
+media_retention_days = 7    # downloads older than this are deleted (checked every 6h); 0 = keep
 
 [users]   # open_id -> display name shown to the bot
 # "ou_xxx" = "Eliot"

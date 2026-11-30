@@ -4,7 +4,8 @@ lark_oapi.ws.client keeps a single module-level event loop and its
 `Client.start()` blocks on it, so two clients in two threads would both try
 to run the same loop and crash. Instead, one thread runs that loop and every
 client's connect + ping loop is scheduled on it. This mirrors
-`Client.start()` and depends on its private methods (lark-oapi 1.5.3, pinned).
+`Client.start()` and depends on its private methods (verified on lark-oapi 1.9.0;
+the version is pinned, so re-run the two-connection check before upgrading).
 """
 
 from __future__ import annotations

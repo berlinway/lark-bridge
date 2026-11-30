@@ -10,6 +10,7 @@ card_update_interval = 1.5  # min seconds between patches of one card
 poll_interval = 2.0         # seconds between Orca status polls
 orca_bin = "/Applications/Orca.app/Contents/Resources/bin/orca"
 db_path = "lark-bridge.db"
+media_dir = "media"         # downloaded Lark images/files
 
 [users]   # open_id -> display name shown to the bot
 # "ou_xxx" = "Eliot"

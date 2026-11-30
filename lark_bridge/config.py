@@ -45,6 +45,7 @@ class Config:
     poll_interval: float = 2.0
     orca_bin: str = "/Applications/Orca.app/Contents/Resources/bin/orca"
     db_path: str = "lark-bridge.db"
+    media_dir: str = "media"  # downloaded Lark images/files, per bot and message
 
     def binding(self, name: str) -> BotBinding:
         for b in self.bots:
@@ -58,7 +59,7 @@ class Config:
 
 
 _SCALARS = {"allowed_users", "users", "max_concurrent", "turn_timeout", "idle_expire_hours",
-            "card_update_interval", "poll_interval", "orca_bin", "db_path"}
+            "card_update_interval", "poll_interval", "orca_bin", "db_path", "media_dir"}
 
 
 def _load_dotenv(path: Path) -> None:
@@ -130,4 +131,6 @@ def load(base_dir: Path) -> Config:
     cfg = parse(data, os.environ.get("LARK_DOMAIN", "feishu"))
     if not Path(cfg.db_path).is_absolute():
         cfg.db_path = str(base_dir / cfg.db_path)
+    if not Path(cfg.media_dir).is_absolute():
+        cfg.media_dir = str(base_dir / cfg.media_dir)
     return cfg

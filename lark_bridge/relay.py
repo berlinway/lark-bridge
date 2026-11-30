@@ -11,7 +11,9 @@ from typing import Any, Protocol
 
 from lark_bridge import cards
 from lark_bridge.config import Config
-from lark_bridge.lark_client import Incoming
+from pathlib import Path
+
+from lark_bridge.lark_client import Attachment, Incoming
 from lark_bridge.orca import DONE_STATES, OrcaError, extract_reply
 from lark_bridge.store import Store
 
@@ -24,6 +26,8 @@ class LarkLike(Protocol):
     async def reply_card(self, message_id: str, card: str) -> str: ...
     async def update_card(self, card_message_id: str, card: str) -> None: ...
     async def react(self, message_id: str, emoji: str) -> None: ...
+    async def fetch_quoted(self, message_id: str) -> str | None: ...
+    async def download(self, message_id: str, att: Attachment, dest_dir: Path) -> Path: ...
 
 
 class OrcaLike(Protocol):
@@ -55,13 +59,26 @@ def _store_key(msg: Incoming) -> str:
     return f"{msg.binding}:{msg.thread_key}"
 
 
-def compose_body(msg: Incoming, cfg: Config, first: bool) -> str:
+_KIND_LABEL = {"image": "图片", "file": "文件", "audio": "语音", "media": "视频"}
+
+
+def compose_body(
+    msg: Incoming, cfg: Config, first: bool,
+    files: list[tuple[Attachment, Path]] = (), failed: list[tuple[Attachment, str]] = (),
+) -> str:
     who = cfg.users.get(msg.sender_open_id, msg.sender_open_id)
     where = "群聊" if msg.chat_type == "group" else "私聊"
     lines = [f"来自飞书{where}，{who}："]
     if msg.quoted_text:
         lines.append("> " + msg.quoted_text.replace("\n", "\n> "))
-    lines.append(msg.text)
+    if msg.text:
+        lines.append(msg.text)
+    if files:
+        lines.append("\n附件（已下载到本机，可以直接读取）：")
+        lines += [f"- {_KIND_LABEL.get(a.kind, a.kind)}：{p}" for a, p in files]
+    if failed:
+        lines.append("\n这些附件没下载下来：")
+        lines += [f"- {_KIND_LABEL.get(a.kind, a.kind)} {a.name}：{err}" for a, err in failed]
     if first:
         lines.append(
             "\n---\n这条消息来自 lark-bridge。直接在本对话里用文字回答即可，"
@@ -94,10 +111,19 @@ class Relay:
             logger.exception("unhandled error for message %s", msg.message_id)
 
     async def _handle(self, msg: Incoming) -> None:
+        if not self.store.first_time(f"{msg.binding}:{msg.message_id}", now=self._clock()):
+            logger.info("[%s] duplicate event for %s, skipped", msg.binding, msg.message_id)
+            return
         binding = self.cfg.binding(msg.binding)
         lark = self.larks[msg.binding]
         bot = binding.bot_for(msg.chat_id)
-        if not self.cfg.allowed(binding, msg.sender_open_id):
+        allowed = self.cfg.allowed(binding, msg.sender_open_id)
+        if not msg.mentioned:
+            # Group message without an @: only follow-ups in a thread this bot is already in,
+            # like Orca's Slack bots. Anything else is chatter between people; stay silent.
+            if not (allowed and self._active_row(msg, bot)):
+                return
+        if not allowed:
             await lark.reply_card(
                 msg.message_id,
                 cards.build("denied", bot, f"你还不在 lark-bridge 白名单里。\n\n你的 open_id：`{msg.sender_open_id}`\n\n"
@@ -127,8 +153,13 @@ class Relay:
         subject = f"{token} 飞书消息"
         await card.update(cards.build("working", bot, "已转给 Orca，等待 Bot 开始…"), force=True)
 
+        files, failed = await self._gather_inputs(msg, card, bot)
+        if msg.attachments and not files and not msg.text:
+            await card.update(cards.build("error", bot, "附件都没下载下来：\n" + "\n".join(
+                f"- {a.name}：{err}" for a, err in failed) + "\n\n检查飞书应用是否有 `im:resource` 权限。"), force=True)
+            return
         try:
-            chat_id = await self._deliver(msg, bot, token, subject)
+            chat_id = await self._deliver(msg, bot, token, subject, files, failed)
         except OrcaError as e:
             logger.warning("deliver failed: %s", e)
             await card.update(cards.build("error", bot, f"发不进 Orca：`{e}`\n\nOrca 是否在运行？"), force=True)
@@ -150,16 +181,38 @@ class Relay:
             await card.update(cards.build("done", bot, text, footer), force=True)
             await self.larks[msg.binding].react(msg.message_id, "DONE")
 
-    async def _deliver(self, msg: Incoming, bot: str, token: str, subject: str) -> str:
+    def _active_row(self, msg: Incoming, bot: str):
         row = self.store.get(_store_key(msg))
-        fresh = row and row.bot == bot and self._clock() - row.updated_at < self.cfg.idle_expire_hours * 3600
-        if row and fresh:
+        if row and row.bot == bot and self._clock() - row.updated_at < self.cfg.idle_expire_hours * 3600:
+            return row
+        return None
+
+    async def _gather_inputs(self, msg: Incoming, card: CardUpdater, bot: str):
+        lark = self.larks[msg.binding]
+        if msg.quote_parent_id and msg.quoted_text is None:
+            msg.quoted_text = await lark.fetch_quoted(msg.quote_parent_id)
+        files: list[tuple[Attachment, Path]] = []
+        failed: list[tuple[Attachment, str]] = []
+        if msg.attachments:
+            await card.update(cards.build("working", bot, f"正在下载 {len(msg.attachments)} 个附件…"), force=True)
+            dest = Path(self.cfg.media_dir) / msg.binding / msg.message_id
+            for att in msg.attachments:
+                try:
+                    files.append((att, await lark.download(msg.message_id, att, dest)))
+                except Exception as e:
+                    logger.warning("[%s] attachment %s of %s failed: %s", msg.binding, att.key, msg.message_id, e)
+                    failed.append((att, str(e)[:200]))
+        return files, failed
+
+    async def _deliver(self, msg: Incoming, bot: str, token: str, subject: str, files=(), failed=()) -> str:
+        row = self._active_row(msg, bot)
+        if row:
             try:
-                await self.orca.send(bot, row.chat_id, subject, compose_body(msg, self.cfg, first=False))
+                await self.orca.send(bot, row.chat_id, subject, compose_body(msg, self.cfg, False, files, failed))
                 return row.chat_id
             except OrcaError as e:
                 logger.info("follow-up to chat %s failed (%s); opening a new chat", row.chat_id, e)
-        await self.orca.send(bot, "new", subject, compose_body(msg, self.cfg, first=True))
+        await self.orca.send(bot, "new", subject, compose_body(msg, self.cfg, True, files, failed))
         return await self.orca.find_new_chat(bot, token)
 
     async def _wait_for_reply(

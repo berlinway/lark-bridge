@@ -1,7 +1,7 @@
 import json
 
 from lark_bridge import cards
-from lark_bridge.lark_client import extract_text, thread_key_of
+from lark_bridge.lark_client import extract_text, parse_content, thread_key_of
 from lark_bridge.orca import extract_reply, find_chat_id
 from lark_bridge.store import Store
 
@@ -72,3 +72,20 @@ def test_dotenv_strips_inline_comments(tmp_path, monkeypatch):
     import os
 
     assert (os.environ["A1"], os.environ["A2"], os.environ["A3"]) == ("feishu", "x # y", "plain")
+
+
+def test_parse_image_file_and_post_with_image():
+    text, atts = parse_content(json.dumps({"image_key": "img_1"}), "image")
+    assert text == "" and [(a.kind, a.key, a.resource_type) for a in atts] == [("image", "img_1", "image")]
+    _, atts = parse_content(json.dumps({"file_key": "f_1", "file_name": "app.log"}), "file")
+    assert [(a.kind, a.name, a.resource_type) for a in atts] == [("file", "app.log", "file")]
+    post = {"zh_cn": {"content": [[{"tag": "text", "text": "报错如下"}], [{"tag": "img", "image_key": "img_2"}]]}}
+    text, atts = parse_content(json.dumps(post), "post")
+    assert text == "报错如下" and [a.key for a in atts] == ["img_2"]
+
+
+def test_store_first_time(tmp_path):
+    s = Store(str(tmp_path / "s.db"))
+    assert s.first_time("ops:om_1", now=100) is True
+    assert s.first_time("ops:om_1", now=101) is False
+    assert s.first_time("ops:om_1", now=100 + 8 * 86400) is True  # pruned after a week

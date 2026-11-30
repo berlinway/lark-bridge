@@ -41,7 +41,7 @@ Stop it with `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.lark-bri
 ## Adding a bot
 
 1. Create an Orca bot in Orca (for example `coder`).
-2. Create a custom app in the Lark Open Platform: turn on the bot capability; under Events, choose "long connection" and subscribe to `im.message.receive_v1`; add permissions `im:message`, `im:message:send_as_bot` and `im:message.reactions:write`, plus `bot:info` for group @ detection; publish it.
+2. Create a custom app in the Lark Open Platform: turn on the bot capability; under Events, choose "long connection" and subscribe to `im.message.receive_v1`; add permissions `im:message`, `im:message:send_as_bot`, `im:message.reactions:write`, `im:resource` (to download images and files) and `bot:info` (without it, group messages are all ignored); publish it.
 3. Add a `[[bots]]` entry to `config.toml` and put its secret in `.env`.
 4. Restart lark-bridge. The startup log shows `<name>->` followed by the Orca bot, and warns if that Orca bot doesn't exist.
 
@@ -50,7 +50,9 @@ The concurrency cap `max_concurrent` applies across all bots.
 ## Usage
 
 - **Private chat:** send a message, and the bot answers inside a thread on it. Reply in that thread to keep the conversation going.
-- **Group chat:** @ the Lark bot you want. If several Lark bots are in the same group, each runs its own threads and sessions, independent of the others.
+- **Group chat:** @ the Lark bot you want to start a thread. **Follow-ups in that thread don't need an @**, the same as Slack bots in Orca. If several Lark bots are in the same group, each runs its own threads and sessions, independent of the others.
+- **Images / files / voice / video:** the bridge downloads them to `media/<bot>/<message_id>/` and puts the local paths in the message, so the bot opens them directly (Claude can read images). Images inside rich-text posts are supported too.
+- **Lark re-sending an event** doesn't make the bot run the same turn twice (processed message_ids are recorded in SQLite).
 - **Not on the allowlist:** you get a card showing your open_id. Add it to `allowed_users` and restart.
 
 ## Tests

@@ -42,6 +42,16 @@ class FakeLark:
     async def react(self, mid, emoji):
         self.reactions.append((mid, emoji))
 
+    fail_download = False
+
+    async def fetch_quoted(self, mid):
+        return f"quoted text of {mid}"
+
+    async def download(self, mid, att, dest):
+        if self.fail_download:
+            raise RuntimeError("99991672 no im:resource permission")
+        return dest / att.name
+
     def last(self, cid):
         return json.loads(self.cards[cid][-1])
 
@@ -108,9 +118,9 @@ def make(tmp_path, orca=None, **cfg_kw):
     return relay, larks["ops"], orca, clock
 
 
-def msg(mid, thread=None, sender=ME, text="你好", via="ops", chat="oc_1"):
-    return Incoming(binding=via, thread_key=thread or mid, chat_id=chat, chat_type="p2p",
-                    message_id=mid, sender_open_id=sender, text=text)
+def msg(mid, thread=None, sender=ME, text="你好", via="ops", chat="oc_1", group=False, mentioned=True, **kw):
+    return Incoming(binding=via, thread_key=thread or mid, chat_id=chat, chat_type="group" if group else "p2p",
+                    message_id=mid, sender_open_id=sender, text=text, mentioned=mentioned, **kw)
 
 
 async def test_new_thread_opens_new_chat_and_posts_answer(tmp_path):
@@ -257,3 +267,56 @@ async def test_concurrency_cap_is_global_across_bots(tmp_path):
     relay._run_turn = run_turn
     await asyncio.gather(relay.handle(msg("om_1", via="ops")), relay.handle(msg("om_2", via="coder")))
     assert peak == 1 and len(orca.sends) == 2
+
+
+async def test_redelivered_event_runs_once(tmp_path):
+    relay, _, orca, _ = make(tmp_path)
+    await relay.handle(msg("om_1"))
+    await relay.handle(msg("om_1"))
+    assert len(orca.sends) == 1
+
+
+async def test_group_message_without_mention_outside_bot_thread_is_ignored(tmp_path):
+    relay, lark, orca, _ = make(tmp_path)
+    await relay.handle(msg("om_1", group=True, mentioned=False))
+    assert orca.sends == [] and lark.cards == {}
+
+
+async def test_group_followup_in_bot_thread_needs_no_mention(tmp_path):
+    relay, _, orca, _ = make(tmp_path)
+    await relay.handle(msg("om_1", group=True))
+    await relay.handle(msg("om_2", thread="om_1", group=True, mentioned=False, text="继续"))
+    assert [s[1] for s in orca.sends] == ["new", "chat1"]
+
+
+async def test_stranger_chatting_in_bot_thread_is_silently_ignored(tmp_path):
+    relay, lark, orca, _ = make(tmp_path)
+    await relay.handle(msg("om_1", group=True))
+    await relay.handle(msg("om_2", thread="om_1", group=True, mentioned=False, sender="ou_x"))
+    assert len(orca.sends) == 1 and len(lark.cards) == 1
+
+
+async def test_attachments_are_downloaded_and_listed_for_the_bot(tmp_path):
+    from lark_bridge.lark_client import Attachment
+    relay, _, orca, _ = make(tmp_path, media_dir=str(tmp_path / "media"))
+    atts = [Attachment("image", "img_k", "image.png"), Attachment("file", "f_k", "app.log")]
+    await relay.handle(msg("om_1", text="看下这个报错", attachments=atts))
+    body = orca.sends[0][3]
+    assert str(tmp_path / "media" / "ops" / "om_1" / "image.png") in body
+    assert "app.log" in body and "看下这个报错" in body
+
+
+async def test_image_only_message_with_failed_download_shows_error(tmp_path):
+    from lark_bridge.lark_client import Attachment
+    relay, lark, orca, _ = make(tmp_path)
+    lark.fail_download = True
+    await relay.handle(msg("om_1", text="", attachments=[Attachment("image", "k", "image.png")]))
+    assert orca.sends == []
+    card = lark.last("card1")
+    assert "出错" in card["header"]["title"]["content"] and "im:resource" in card["elements"][0]["content"]
+
+
+async def test_quoted_message_is_fetched_and_passed(tmp_path):
+    relay, _, orca, _ = make(tmp_path)
+    await relay.handle(msg("om_2", quote_parent_id="om_0"))
+    assert "> quoted text of om_0" in orca.sends[0][3]

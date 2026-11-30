@@ -75,3 +75,12 @@ Bot 的卡片以 `reply_in_thread` 回复首条消息，用户在话题里继续
 - Store key = `<binding>:<thread_key>`. The token = `[lb:<binding>:<message_id>]`. Two Lark bots in the same group don't interfere.
 - `max_concurrent` is a global cap across all bots.
 - Validation: names must be unique and each `lark_app_id` must be unique. At startup it checks that each Orca bot exists.
+
+## Addendum 2026-11-30: attachments, group threads, dedup, SDK upgrade
+
+- **Attachments:** `parse_content` recognises image / file / audio / media and `img`/`media` inside a post. The relay downloads them with `im.v1.message_resource.get` to `media_dir/<binding>/<message_id>/` and lists the local paths in the message body. `orchestration send --file` only works together with `--item` and can't be attached to a chat, so the bridge passes paths instead; the bot runs on the same computer and reads them itself. If every attachment fails to download and there's no text, the card shows an error and suggests checking the `im:resource` permission.
+- **Group threads:** the Lark side no longer filters messages without an @. Instead it marks `Incoming.mentioned`. The relay accepts a message without an @ only when the sender is on the allowlist and the thread already has a non-expired chat for this bot. Everything else is ignored silently.
+- **Dedup:** SQLite table `seen(key=<binding>:<message_id>)`, kept for 7 days.
+- **Faster event handling:** the ws callback now only parses the message. Fetching the quoted message and downloading attachments happen asynchronously in the relay, so the callback returns quickly and Lark has fewer reasons to re-send.
+- **SDK:** `lark-oapi` 1.5.3 → 1.9.0 (latest stable). The ws client internals `ws_hub` relies on (module-level `loop`, `_connect`, `_ping_loop`, `_reconnect`, `_disconnect`, `_auto_reconnect`) are unchanged, and two connections in one process were verified to work. 2.0 is still a dev pre-release and is skipped.
+- Missing `bot:info` is now logged as ERROR at startup, with instructions to fix it.

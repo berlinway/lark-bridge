@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from lark_bridge.config import Config
+from lark_bridge.config import BotBinding, Config
 from lark_bridge.lark_client import Incoming
 from lark_bridge.orca import OrcaError
 from lark_bridge.relay import Relay
@@ -90,17 +90,26 @@ class FakeOrca:
         return list(self.entries[chat])
 
 
-def make(tmp_path, orca=None, **cfg_kw):
-    cfg = Config(lark_app_id="a", lark_app_secret="b", default_bot="ops", allowed_users=[ME], **cfg_kw)
+def binding(name, orca_bot=None, **kw):
+    return BotBinding(name=name, orca_bot=orca_bot or name, lark_app_id=f"cli_{name}", lark_app_secret="s", **kw)
+
+
+def make_multi(tmp_path, bindings, orca=None, **cfg_kw):
+    cfg = Config(bots=bindings, allowed_users=[ME], **cfg_kw)
     clock = Clock()
-    lark = FakeLark()
+    larks = {b.name: FakeLark() for b in bindings}
     orca = orca or FakeOrca()
-    relay = Relay(cfg, lark, orca, Store(str(tmp_path / "t.db")), clock=clock, sleep=clock.sleep)
-    return relay, lark, orca, clock
+    relay = Relay(cfg, larks, orca, Store(str(tmp_path / "t.db")), clock=clock, sleep=clock.sleep)
+    return relay, larks, orca, clock
 
 
-def msg(mid, thread=None, sender=ME, text="你好"):
-    return Incoming(thread_key=thread or mid, chat_id="oc_1", chat_type="p2p",
+def make(tmp_path, orca=None, **cfg_kw):
+    relay, larks, orca, clock = make_multi(tmp_path, [binding("ops")], orca, **cfg_kw)
+    return relay, larks["ops"], orca, clock
+
+
+def msg(mid, thread=None, sender=ME, text="你好", via="ops", chat="oc_1"):
+    return Incoming(binding=via, thread_key=thread or mid, chat_id=chat, chat_type="p2p",
                     message_id=mid, sender_open_id=sender, text=text)
 
 
@@ -108,7 +117,7 @@ async def test_new_thread_opens_new_chat_and_posts_answer(tmp_path):
     relay, lark, orca, _ = make(tmp_path)
     await relay.handle(msg("om_1"))
     assert orca.sends[0][1] == "new"
-    assert "[lb:om_1]" in orca.sends[0][2]
+    assert "[lb:ops:om_1]" in orca.sends[0][2]
     card = lark.last("card1")
     assert "完成" in card["header"]["title"]["content"]
     assert card["elements"][0]["content"] == "hi"
@@ -196,3 +205,55 @@ async def test_concurrency_cap_queues_extra_turns(tmp_path):
     assert len(orca.sends) == 3
     queued_texts = [json.loads(cs[0])["elements"][0]["content"] for cs in lark.cards.values()]
     assert any("排队" in t for t in queued_texts)
+
+
+async def test_each_lark_bot_routes_to_its_own_orca_bot(tmp_path):
+    relay, larks, orca, _ = make_multi(tmp_path, [binding("ops"), binding("coder")])
+    await relay.handle(msg("om_1", via="ops"))
+    await relay.handle(msg("om_2", via="coder"))
+    assert [s[0] for s in orca.sends] == ["ops", "coder"]
+    assert "ops" in larks["ops"].last("card1")["header"]["title"]["content"]
+    assert "coder" in larks["coder"].last("card1")["header"]["title"]["content"]
+
+
+async def test_same_thread_seen_by_two_lark_bots_gets_two_chats(tmp_path):
+    relay, _, orca, _ = make_multi(tmp_path, [binding("ops"), binding("coder")])
+    await relay.handle(msg("om_1", via="ops"))
+    await relay.handle(msg("om_1", via="coder"))
+    await relay.handle(msg("om_2", thread="om_1", via="coder"))
+    assert [(s[0], s[1]) for s in orca.sends] == [("ops", "new"), ("coder", "new"), ("coder", "chat2")]
+
+
+async def test_chat_override_within_one_lark_bot(tmp_path):
+    relay, _, orca, _ = make_multi(tmp_path, [binding("ops", chats={"oc_dev": "coder"})])
+    await relay.handle(msg("om_1", chat="oc_dev"))
+    await relay.handle(msg("om_2", chat="oc_other"))
+    assert [s[0] for s in orca.sends] == ["coder", "ops"]
+
+
+async def test_per_bot_allowlist_overrides_global(tmp_path):
+    relay, larks, orca, _ = make_multi(tmp_path, [binding("ops"), binding("open", allowed_users=["ou_guest"])])
+    await relay.handle(msg("om_1", via="open", sender="ou_guest"))
+    await relay.handle(msg("om_2", via="open", sender=ME))
+    await relay.handle(msg("om_3", via="ops", sender="ou_guest"))
+    assert [s[0] for s in orca.sends] == ["open"]
+
+
+async def test_concurrency_cap_is_global_across_bots(tmp_path):
+    relay, _, orca, _ = make_multi(tmp_path, [binding("ops"), binding("coder")],
+                                   orca=FakeOrca(delay_polls=3), max_concurrent=1)
+    running = peak = 0
+    orig = relay._run_turn
+
+    async def run_turn(*a):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        try:
+            await orig(*a)
+        finally:
+            running -= 1
+
+    relay._run_turn = run_turn
+    await asyncio.gather(relay.handle(msg("om_1", via="ops")), relay.handle(msg("om_2", via="coder")))
+    assert peak == 1 and len(orca.sends) == 2

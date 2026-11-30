@@ -66,3 +66,12 @@ Bot 的卡片以 `reply_in_thread` 回复首条消息，用户在话题里继续
 
 - 单元测试：store、路由、orca 输出解析、relay（假的 orca 和 lark）。
 - 手动端到端：飞书里给机器人发「你好」，确认 Bot 回复，并在同一话题里追问。
+
+## Addendum 2026-11-30: multiple bots
+
+- `config.toml` adds `[[bots]]`: each entry is one Lark app bound to one Orca bot (`orca_bot`, `lark_app_id`, `lark_secret_env`, plus optional `name`, `chats`, `allowed_users`, `lark_domain`). Without `[[bots]]` it falls back to the old single-bot config.
+- Each Lark app is a `LarkClient`. `Incoming.binding` records which app received the message.
+- **Long connections:** lark-oapi's ws client has one global event loop per module, so it can't use one thread per client. `ws_hub.py` runs that loop in a single thread and schedules every client's connect and ping on it. If one bot fails to connect, the others keep running.
+- Store key = `<binding>:<thread_key>`. The token = `[lb:<binding>:<message_id>]`. Two Lark bots in the same group don't interfere.
+- `max_concurrent` is a global cap across all bots.
+- Validation: names must be unique and each `lark_app_id` must be unique. At startup it checks that each Orca bot exists.

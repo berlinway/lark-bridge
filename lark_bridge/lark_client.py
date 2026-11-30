@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import re
-import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -33,6 +32,7 @@ _OFFLINE_MSG_THRESHOLD_SECS = 60
 
 @dataclass
 class Incoming:
+    binding: str  # name of the BotBinding (Lark app) that received it
     thread_key: str  # root_id of the thread, or this message's id if it starts one
     chat_id: str
     chat_type: str  # "p2p" | "group"
@@ -71,7 +71,8 @@ def thread_key_of(message_id: str, root_id: str | None) -> str:
 
 
 class LarkClient:
-    def __init__(self, app_id: str, app_secret: str, domain: str = "feishu") -> None:
+    def __init__(self, name: str, app_id: str, app_secret: str, domain: str = "feishu") -> None:
+        self.name = name
         self._app_id = app_id
         self._app_secret = app_secret
         self._domain = lark.FEISHU_DOMAIN if domain == "feishu" else lark.LARK_DOMAIN
@@ -84,12 +85,13 @@ class LarkClient:
 
     # ---- inbound ----
 
-    async def start(self, handler: MessageHandler) -> None:
+    async def prepare(self, handler: MessageHandler) -> Any:
+        """Fetch bot identity and return a ws client; ws_hub runs it."""
         self._handler = handler
         self._loop = asyncio.get_running_loop()
         self.bot_open_id = await asyncio.to_thread(self._fetch_bot_open_id)
         if not self.bot_open_id:
-            logger.warning("bot open_id unknown: group messages will be ignored (needs bot:info permission)")
+            logger.warning("[%s] bot open_id unknown: group messages will be ignored (needs bot:info permission)", self.name)
         events = (
             lark.EventDispatcherHandler.builder("", "")
             .register_p2_im_message_receive_v1(self._on_event)
@@ -98,12 +100,10 @@ class LarkClient:
             .register_p2_im_message_reaction_deleted_v1(lambda _d: None)
             .build()
         )
-        ws = lark.ws.Client(
+        return lark.ws.Client(
             self._app_id, self._app_secret, event_handler=events,
             log_level=lark.LogLevel.INFO, domain=self._domain,
         )
-        threading.Thread(target=ws.start, daemon=True, name="lark-ws").start()
-        logger.info("Lark long connection started")
 
     def _fetch_bot_open_id(self) -> str | None:
         try:
@@ -139,11 +139,12 @@ class LarkClient:
             if msg.parent_id and not msg.thread_id:
                 quoted = self._fetch_text(msg.parent_id)
             incoming = Incoming(
+                binding=self.name,
                 thread_key=thread_key_of(msg.message_id, msg.root_id),
                 chat_id=msg.chat_id, chat_type=chat_type, message_id=msg.message_id,
                 sender_open_id=sender, text=text, quoted_text=quoted,
             )
-            logger.info("message %s from %s thread=%s: %s", msg.message_id, sender, incoming.thread_key, text[:80])
+            logger.info("[%s] message %s from %s thread=%s: %s", self.name, msg.message_id, sender, incoming.thread_key, text[:80])
             assert self._loop and self._handler
             asyncio.run_coroutine_threadsafe(self._handler(incoming), self._loop)
         except Exception:

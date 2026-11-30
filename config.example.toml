@@ -1,10 +1,9 @@
-# Orca bot that handles chats with no entry in [chats]
-default_bot = "relay-ops"
-
-# Lark open_ids allowed to wake bots. A stranger gets a card with their open_id.
+# ---- Global ----
+# Lark open_ids allowed to wake bots (a bot can override with its own allowed_users).
+# A stranger gets a card with their open_id.
 allowed_users = ["ou_xxx"]
 
-max_concurrent = 4          # Orca sessions running at once; the rest queue
+max_concurrent = 4          # Orca sessions running at once, across ALL bots; the rest queue
 turn_timeout = 1800         # seconds before a turn's card is marked timed out
 idle_expire_hours = 24      # thread idle this long -> next message opens a new chat
 card_update_interval = 1.5  # min seconds between patches of one card
@@ -12,8 +11,29 @@ poll_interval = 2.0         # seconds between Orca status polls
 orca_bin = "/Applications/Orca.app/Contents/Resources/bin/orca"
 db_path = "lark-bridge.db"
 
-[chats]   # Lark chat_id -> Orca bot name
-# "oc_xxx" = "relay-ops"
-
 [users]   # open_id -> display name shown to the bot
 # "ou_xxx" = "Eliot"
+
+# ---- Bots: one Lark app per Orca bot ----
+# Each Lark app needs: bot capability, long-connection events, im.message.receive_v1.
+# Its secret goes in .env under the name given by lark_secret_env.
+
+[[bots]]
+orca_bot = "relay-ops"
+lark_app_id = "cli_aaa"
+lark_secret_env = "LARK_SECRET_RELAY_OPS"
+
+[[bots]]
+orca_bot = "coder"
+lark_app_id = "cli_bbb"
+lark_secret_env = "LARK_SECRET_CODER"
+# name = "coder-2"                 # only needed if two Lark apps share one orca_bot
+# lark_domain = "lark"             # international Lark; default "feishu"
+# allowed_users = ["ou_yyy"]       # replaces the global list for this bot
+# [bots.chats]                     # this Lark app, this group -> a different Orca bot
+# "oc_xxx" = "relay-ops"
+
+# ---- Legacy single-bot mode (no [[bots]]) ----
+# default_bot = "relay-ops"        # with LARK_APP_ID / LARK_APP_SECRET in .env
+# [chats]
+# "oc_xxx" = "coder"

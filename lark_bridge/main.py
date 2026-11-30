@@ -8,9 +8,10 @@ import os
 import signal
 from pathlib import Path
 
+from lark_bridge import ws_hub
 from lark_bridge.config import load
 from lark_bridge.lark_client import LarkClient
-from lark_bridge.orca import OrcaClient
+from lark_bridge.orca import OrcaClient, OrcaError
 from lark_bridge.relay import Relay
 from lark_bridge.store import Store
 
@@ -23,10 +24,20 @@ async def main() -> None:
     orca = OrcaClient(cfg.orca_bin)
     if not await orca.ping():
         logger.warning("Orca runtime not reachable right now; messages will get an error card until it is")
-    lark = LarkClient(cfg.lark_app_id, cfg.lark_app_secret, cfg.lark_domain)
-    relay = Relay(cfg, lark, orca, Store(cfg.db_path))
-    await lark.start(relay.handle)
-    logger.info("lark-bridge up: default bot=%s, %d allowed users", cfg.default_bot, len(cfg.allowed_users))
+    else:
+        for b in cfg.bots:
+            for bot in {b.orca_bot, *b.chats.values()}:
+                try:
+                    await orca.list_chats(bot)
+                except OrcaError as e:
+                    logger.warning("[%s] Orca bot %r looks missing: %s", b.name, bot, e)
+
+    larks = {b.name: LarkClient(b.name, b.lark_app_id, b.lark_app_secret, b.lark_domain) for b in cfg.bots}
+    relay = Relay(cfg, larks, orca, Store(cfg.db_path))
+    ws_clients = {name: await lark.prepare(relay.handle) for name, lark in larks.items()}
+    ws_hub.start(ws_clients)
+    logger.info("lark-bridge up: %s; max_concurrent=%d",
+                ", ".join(f"{b.name}->{b.orca_bot}" for b in cfg.bots), cfg.max_concurrent)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

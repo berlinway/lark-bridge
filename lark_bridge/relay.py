@@ -50,6 +50,11 @@ class CardUpdater:
         await self._lark.update_card(self._id, card)
 
 
+def _store_key(msg: Incoming) -> str:
+    # Two Lark bots in the same group see the same message ids; keep their threads apart.
+    return f"{msg.binding}:{msg.thread_key}"
+
+
 def compose_body(msg: Incoming, cfg: Config, first: bool) -> str:
     who = cfg.users.get(msg.sender_open_id, msg.sender_open_id)
     where = "群聊" if msg.chat_type == "group" else "私聊"
@@ -70,13 +75,13 @@ class Relay:
     def __init__(
         self,
         cfg: Config,
-        lark: LarkLike,
+        larks: dict[str, LarkLike],  # binding name -> Lark client
         orca: OrcaLike,
         store: Store,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Any] = asyncio.sleep,
     ) -> None:
-        self.cfg, self.lark, self.orca, self.store = cfg, lark, orca, store
+        self.cfg, self.larks, self.orca, self.store = cfg, larks, orca, store
         self._clock, self._sleep = clock, sleep
         self._slots = asyncio.Semaphore(cfg.max_concurrent)
         self._thread_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -89,21 +94,23 @@ class Relay:
             logger.exception("unhandled error for message %s", msg.message_id)
 
     async def _handle(self, msg: Incoming) -> None:
-        bot = self.cfg.bot_for(msg.chat_id)
-        if msg.sender_open_id not in self.cfg.allowed_users:
-            await self.lark.reply_card(
+        binding = self.cfg.binding(msg.binding)
+        lark = self.larks[msg.binding]
+        bot = binding.bot_for(msg.chat_id)
+        if not self.cfg.allowed(binding, msg.sender_open_id):
+            await lark.reply_card(
                 msg.message_id,
                 cards.build("denied", bot, f"你还不在 lark-bridge 白名单里。\n\n你的 open_id：`{msg.sender_open_id}`\n\n"
                             "把它加进 config.toml 的 `allowed_users` 后重启 lark-bridge。"),
             )
             return
 
-        await self.lark.react(msg.message_id, "THUMBSUP")
+        await lark.react(msg.message_id, "THUMBSUP")
         note = f"并发已满，前面还有 {self._waiting} 个在排队" if self._slots.locked() else "收到，马上开始"
-        card_id = await self.lark.reply_card(msg.message_id, cards.build("queued", bot, note))
-        card = CardUpdater(self.lark, card_id, self.cfg.card_update_interval, self._clock)
+        card_id = await lark.reply_card(msg.message_id, cards.build("queued", bot, note))
+        card = CardUpdater(lark, card_id, self.cfg.card_update_interval, self._clock)
 
-        async with self._thread_locks[msg.thread_key]:
+        async with self._thread_locks[_store_key(msg)]:
             self._waiting += 1
             try:
                 await self._slots.acquire()
@@ -116,7 +123,7 @@ class Relay:
 
     async def _run_turn(self, msg: Incoming, bot: str, card: CardUpdater) -> None:
         started = self._clock()
-        token = f"[lb:{msg.message_id}]"
+        token = f"[lb:{msg.binding}:{msg.message_id}]"
         subject = f"{token} 飞书消息"
         await card.update(cards.build("working", bot, "已转给 Orca，等待 Bot 开始…"), force=True)
 
@@ -127,10 +134,13 @@ class Relay:
             await card.update(cards.build("error", bot, f"发不进 Orca：`{e}`\n\nOrca 是否在运行？"), force=True)
             return
 
-        self.store.put(msg.thread_key, bot, chat_id, now=self._clock())
+        self.store.put(_store_key(msg), bot, chat_id, now=self._clock())
         status, text = await self._wait_for_reply(chat_id, token, bot, card, started)
-        self.store.put(msg.thread_key, bot, chat_id, now=self._clock())
-        footer = f"Orca chat {chat_id[:8]} · {int(self._clock() - started)}s"
+        self.store.put(_store_key(msg), bot, chat_id, now=self._clock())
+        elapsed = int(self._clock() - started)
+        logger.info("[%s] turn %s %s in %ss (bot=%s chat=%s, %d chars)",
+                    msg.binding, msg.message_id, status, elapsed, bot, chat_id[:8], len(text))
+        footer = f"Orca chat {chat_id[:8]} · {elapsed}s"
         if status == "timeout":
             body = (text + "\n\n---\n" if text else "") + "超过时限还没结束。Orca 里的会话没有被停止，可以去 Orca 查看。"
             await card.update(cards.build("timeout", bot, body, footer), force=True)
@@ -138,10 +148,10 @@ class Relay:
             await card.update(cards.build("error", bot, text, footer), force=True)
         else:
             await card.update(cards.build("done", bot, text, footer), force=True)
-            await self.lark.react(msg.message_id, "DONE")
+            await self.larks[msg.binding].react(msg.message_id, "DONE")
 
     async def _deliver(self, msg: Incoming, bot: str, token: str, subject: str) -> str:
-        row = self.store.get(msg.thread_key)
+        row = self.store.get(_store_key(msg))
         fresh = row and row.bot == bot and self._clock() - row.updated_at < self.cfg.idle_expire_hours * 3600
         if row and fresh:
             try:

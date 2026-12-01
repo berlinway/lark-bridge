@@ -28,6 +28,7 @@ class FakeLark:
     def __init__(self):
         self.cards = {}  # card_id -> list of card json
         self.reactions = []
+        self.downloads = []  # (message_id used, resource key)
         self.n = 0
 
     async def reply_card(self, message_id, card):
@@ -50,7 +51,19 @@ class FakeLark:
     async def download(self, mid, att, dest):
         if self.fail_download:
             raise RuntimeError("99991672 no im:resource permission")
+        self.downloads.append((mid, att.key))
         return dest / att.name
+
+    chats = {}  # chat_id -> (name, description); missing = no permission
+    merged = None  # list[SubMessage] or an Exception to raise
+
+    async def chat_info(self, chat_id):
+        return self.chats.get(chat_id)
+
+    async def fetch_merge_forward(self, mid):
+        if isinstance(self.merged, Exception):
+            raise self.merged
+        return self.merged or []
 
     def last(self, cid):
         return json.loads(self.cards[cid][-1])
@@ -350,3 +363,51 @@ async def test_group_chatter_is_not_written_to_sqlite(tmp_path):
     await relay.handle(msg("om_1", group=True, mentioned=False))
     count = relay.store._db.execute("SELECT COUNT(*) FROM seen").fetchone()[0]
     assert count == 0
+
+
+# ---- forwarded content: merge_forward, share_chat ----
+
+def _sub(mid, msg_type, content, t, sender="ou_a"):
+    from lark_bridge.lark_client import SubMessage
+    return SubMessage(message_id=mid, msg_type=msg_type, content=json.dumps(content), create_time=t, sender=sender)
+
+
+async def test_merge_forward_is_expanded_in_order_with_sub_message_attachments(tmp_path):
+    from lark_bridge.lark_client import MERGE_FORWARD_PLACEHOLDER
+    relay, lark, orca, _ = make(tmp_path, users={"ou_a": "张三"})
+    lark.merged = [
+        _sub("om_s1", "text", {"text": "线上 502 了"}, 1_700_000_000_000),
+        _sub("om_s2", "image", {"image_key": "img_1"}, 1_700_000_060_000, sender="ou_b"),
+        _sub("om_s3", "post", {"zh_cn": {"content": [[{"tag": "text", "text": "已回滚"}]]}}, 1_700_000_120_000),
+    ]
+    await relay.handle(msg("om_1", text=MERGE_FORWARD_PLACEHOLDER, merge_forward=True))
+    body = orca.sends[0][3]
+    assert "（共 3 条）" in body
+    assert body.index("线上 502 了") < body.index("[图片]") < body.index("已回滚")
+    assert "张三：线上 502 了" in body and "ou_b：[图片]" in body
+    # The sub-message's image is downloaded with the sub-message's own id, not the parent's.
+    assert lark.downloads == [("om_s2", "img_1")]
+    assert "image.png" in body
+
+
+async def test_merge_forward_expand_failure_still_delivers(tmp_path):
+    from lark_bridge.lark_client import MERGE_FORWARD_PLACEHOLDER
+    relay, lark, orca, _ = make(tmp_path)
+    lark.merged = RuntimeError("230002 bot not in chat")
+    await relay.handle(msg("om_1", text=MERGE_FORWARD_PLACEHOLDER, merge_forward=True))
+    assert "展开失败" in orca.sends[0][3] and "230002" in orca.sends[0][3]
+
+
+async def test_share_chat_is_enriched_with_group_name_and_description(tmp_path):
+    from lark_bridge.lark_client import share_chat_text
+    relay, lark, orca, _ = make(tmp_path)
+    lark.chats = {"oc_x": ("支付告警群", "支付链路 oncall")}
+    await relay.handle(msg("om_1", text=share_chat_text("oc_x"), shared_chat_ids=["oc_x"]))
+    assert "[分享群聊 chat_id=oc_x 群名称=支付告警群 群描述=支付链路 oncall]" in orca.sends[0][3]
+
+
+async def test_share_chat_without_permission_keeps_chat_id_only(tmp_path):
+    from lark_bridge.lark_client import share_chat_text
+    relay, _, orca, _ = make(tmp_path)
+    await relay.handle(msg("om_1", text=share_chat_text("oc_secret"), shared_chat_ids=["oc_secret"]))
+    assert "[分享群聊 chat_id=oc_secret]" in orca.sends[0][3]

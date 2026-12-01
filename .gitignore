@@ -7,3 +7,15 @@ __pycache__/
 config.toml
 *.log
 media/
+
+# Local config & secrets (only the *.example files are tracked)
+.env.*
+!.env.example
+config.*.toml
+!config.example.toml
+*.local.toml
+*.local.json
+deploy/*.local.plist
+.claude/settings.local.json
+lark-bridge.db-*
+.DS_Store

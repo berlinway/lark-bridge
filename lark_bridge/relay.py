@@ -9,11 +9,18 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import Any, Protocol
 
-from lark_bridge import cards
-from lark_bridge.config import Config
 from pathlib import Path
 
-from lark_bridge.lark_client import Attachment, Incoming
+from lark_bridge import cards
+from lark_bridge.config import Config
+from lark_bridge.lark_client import (
+    MERGE_FORWARD_PLACEHOLDER,
+    Attachment,
+    Incoming,
+    SubMessage,
+    parse_content,
+    share_chat_text,
+)
 from lark_bridge.orca import DONE_STATES, OrcaError, extract_reply
 from lark_bridge.store import Store
 
@@ -28,6 +35,8 @@ class LarkLike(Protocol):
     async def react(self, message_id: str, emoji: str) -> None: ...
     async def fetch_quoted(self, message_id: str) -> str | None: ...
     async def download(self, message_id: str, att: Attachment, dest_dir: Path) -> Path: ...
+    async def chat_info(self, chat_id: str) -> tuple[str, str] | None: ...
+    async def fetch_merge_forward(self, message_id: str) -> list[SubMessage]: ...
 
 
 class OrcaLike(Protocol):
@@ -204,9 +213,14 @@ class Relay:
         return row
 
     async def _gather_inputs(self, msg: Incoming, card: CardUpdater, bot: str):
+        """Every extra Lark API call for a message happens here, off the ws thread."""
         lark = self.larks[msg.binding]
         if msg.quote_parent_id and msg.quoted_text is None:
             msg.quoted_text = await lark.fetch_quoted(msg.quote_parent_id)
+        for chat_id in msg.shared_chat_ids:
+            await self._enrich_shared_chat(msg, chat_id)
+        if msg.merge_forward:
+            await self._expand_merge_forward(msg)
         files: list[tuple[Attachment, Path]] = []
         failed: list[tuple[Attachment, str]] = []
         if msg.attachments:
@@ -214,11 +228,42 @@ class Relay:
             dest = Path(self.cfg.media_dir) / msg.binding / msg.message_id
             for att in msg.attachments:
                 try:
-                    files.append((att, await lark.download(msg.message_id, att, dest)))
+                    # Resources inside a merge_forward belong to their own sub-message.
+                    files.append((att, await lark.download(att.message_id or msg.message_id, att, dest)))
                 except Exception as e:
                     logger.warning("[%s] attachment %s of %s failed: %s", msg.binding, att.key, msg.message_id, e)
                     failed.append((att, str(e)[:200]))
         return files, failed
+
+    async def _enrich_shared_chat(self, msg: Incoming, chat_id: str) -> None:
+        try:
+            info = await self.larks[msg.binding].chat_info(chat_id)
+        except Exception:
+            logger.info("[%s] chat info for %s unavailable", msg.binding, chat_id, exc_info=True)
+            info = None
+        if info:  # no permission / not found: keep just the chat_id
+            msg.text = msg.text.replace(share_chat_text(chat_id), share_chat_text(chat_id, *info))
+
+    async def _expand_merge_forward(self, msg: Incoming) -> None:
+        try:
+            subs = await self.larks[msg.binding].fetch_merge_forward(msg.message_id)
+        except Exception as e:
+            logger.warning("[%s] expanding merge_forward %s failed: %s", msg.binding, msg.message_id, e)
+            msg.text = msg.text.replace(
+                MERGE_FORWARD_PLACEHOLDER, f"{MERGE_FORWARD_PLACEHOLDER}（展开失败：{str(e)[:200]}）")
+            return
+        lines = []
+        for sub in subs:
+            text, atts = parse_content(sub.content, sub.msg_type, sub.message_id)
+            msg.attachments.extend(atts)
+            if not text:
+                text = "、".join(f"[{_KIND_LABEL.get(a.kind, a.kind)}]" for a in atts) or f"[{sub.msg_type}]"
+            who = self.cfg.users.get(sub.sender, sub.sender) or "未知"
+            when = time.strftime("%m-%d %H:%M", time.localtime(sub.create_time / 1000)) if sub.create_time else ""
+            prefix = f"[{when}] {who}" if when else who
+            lines.append(f"{prefix}：" + text.replace("\n", "\n    "))
+        block = f"{MERGE_FORWARD_PLACEHOLDER}（共 {len(subs)} 条）：\n" + ("\n".join(lines) or "（没有子消息）")
+        msg.text = msg.text.replace(MERGE_FORWARD_PLACEHOLDER, block)
 
     async def _deliver(self, msg: Incoming, bot: str, token: str, subject: str, files=(), failed=()) -> str:
         row = self._active_row(msg, bot)

@@ -17,6 +17,7 @@ from lark_oapi.api.im.v1 import (
     CreateMessageReactionRequest,
     CreateMessageReactionRequestBody,
     Emoji,
+    GetChatRequest,
     GetMessageRequest,
     GetMessageResourceRequest,
     PatchMessageRequest,
@@ -37,6 +38,7 @@ class Attachment:
     kind: str  # "image" | "file" | "audio" | "media"
     key: str  # image_key / file_key
     name: str  # file name to save as
+    message_id: str = ""  # message that owns the resource; "" = the incoming message itself
 
     @property
     def resource_type(self) -> str:
@@ -57,11 +59,70 @@ class Incoming:
     mentioned: bool = True  # group: was this bot @-mentioned
     attachments: list[Attachment] = field(default_factory=list)
     quote_parent_id: str | None = None  # quoted (non-thread) parent to fetch
+    shared_chat_ids: list[str] = field(default_factory=list)  # share_chat cards to look up
+    merge_forward: bool = False  # expand this message's forwarded sub-messages in the relay
+
+
+@dataclass
+class SubMessage:
+    """One message inside a merge_forward bundle."""
+    message_id: str
+    msg_type: str
+    content: str
+    create_time: int  # ms
+    sender: str  # display name if Lark gave one, else the sender id
 
 
 MessageHandler = Callable[[Incoming], Awaitable[None]]
 
 _AT_PLACEHOLDER = re.compile(r"@_user_\w+\s*")
+
+MERGE_FORWARD_PLACEHOLDER = "[合并转发的聊天记录]"
+_CARD_TEXT_TAGS = {"text", "plain_text", "lark_md", "markdown"}
+_CARD_SKIP_TAGS = {"action", "button", "overflow", "select_static", "select_person", "date_picker",
+                   "picker_time", "picker_datetime", "input", "form", "img", "image", "hr"}
+
+
+def share_chat_text(chat_id: str, name: str | None = None, description: str | None = None) -> str:
+    extra = (f" 群名称={name}" if name else "") + (f" 群描述={description}" if description else "")
+    return f"[分享群聊 chat_id={chat_id}{extra}]"
+
+
+def _card_text(data: Any) -> str:
+    """Readable text of an interactive card: title, then text/markdown/lark_md nodes in order.
+
+    Handles both the card-schema shape ({"header": {"title": {...}}, "elements": [{"tag": "div", ...}]})
+    and the shape the message API returns ({"title": "...", "elements": [[{"tag": "text", "text": "..."}]]}).
+    """
+    out: list[str] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, str) and value.strip():
+            out.append(value.strip())
+
+    def walk(node: Any) -> None:
+        if isinstance(node, list):
+            for child in node:
+                walk(child)
+            return
+        if not isinstance(node, dict):
+            return
+        tag = node.get("tag")
+        if tag in _CARD_SKIP_TAGS:
+            return  # buttons, inputs, images: labels, not content
+        if tag in _CARD_TEXT_TAGS:
+            add(node.get("content") if isinstance(node.get("content"), str) else node.get("text"))
+        for key, child in node.items():
+            if key in ("content", "text") and isinstance(child, str):
+                continue  # already taken above (or a bare string we don't own)
+            walk(child)
+
+    if isinstance(data, dict) and isinstance(data.get("title"), str):
+        add(data["title"])
+        data = {k: v for k, v in data.items() if k != "title"}
+    walk(data)
+    deduped = [line for i, line in enumerate(out) if line not in out[:i]]
+    return "\n".join(deduped)
 
 
 def parse_content(content: str, msg_type: str, message_id: str = "") -> tuple[str, list[Attachment]]:
@@ -98,12 +159,33 @@ def parse_content(content: str, msg_type: str, message_id: str = "") -> tuple[st
         atts.append(Attachment("audio", data["file_key"], "audio.opus"))
     elif msg_type == "media" and data.get("file_key"):
         atts.append(Attachment("media", data["file_key"], data.get("file_name") or "video.mp4"))
+    elif msg_type == "share_chat" and data.get("chat_id"):
+        text = share_chat_text(data["chat_id"])
+    elif msg_type == "share_user" and data.get("user_id"):
+        text = f"[分享联系人 user_id={data['user_id']}]"
+    elif msg_type == "interactive":
+        text = _card_text(data) or "[卡片消息]"
+    elif msg_type == "merge_forward":
+        text = MERGE_FORWARD_PLACEHOLDER  # the relay expands it; no network calls here
+    if message_id:
+        for att in atts:
+            att.message_id = att.message_id or message_id
     return _AT_PLACEHOLDER.sub("", text).strip(), atts
 
 
 def extract_text(content: str, msg_type: str) -> str | None:
     text, _ = parse_content(content, msg_type)
     return text or None
+
+
+def _shared_chat_ids(content: str, msg_type: str) -> list[str]:
+    if msg_type != "share_chat":
+        return []
+    try:
+        chat_id = json.loads(content).get("chat_id")
+    except (json.JSONDecodeError, AttributeError):
+        return []
+    return [chat_id] if chat_id else []
 
 
 def thread_key_of(message_id: str, root_id: str | None) -> str:
@@ -184,6 +266,8 @@ class LarkClient:
                 attachments=atts,
                 # A reply outside a thread quotes a message worth passing along.
                 quote_parent_id=msg.parent_id if msg.parent_id and not msg.thread_id else None,
+                shared_chat_ids=_shared_chat_ids(msg.content, msg.message_type),
+                merge_forward=msg.message_type == "merge_forward",
             )
             logger.info("[%s] message %s from %s thread=%s mentioned=%s atts=%d: %s", self.name, msg.message_id,
                         sender, incoming.thread_key, incoming.mentioned, len(atts), text[:80])
@@ -210,6 +294,46 @@ class LarkClient:
 
     async def fetch_quoted(self, message_id: str) -> str | None:
         return await asyncio.to_thread(self._fetch_text, message_id)
+
+    async def chat_info(self, chat_id: str) -> tuple[str, str] | None:
+        """(name, description) of a group, or None when not allowed / not found."""
+
+        def call() -> tuple[str, str] | None:
+            try:
+                resp = self._client.im.v1.chat.get(GetChatRequest.builder().chat_id(chat_id).build())
+                if not resp.success() or not resp.data:
+                    logger.info("[%s] chat.get %s failed: %s %s", self.name, chat_id, resp.code, resp.msg)
+                    return None
+                return resp.data.name or "", resp.data.description or ""
+            except Exception:
+                logger.warning("[%s] chat.get %s error", self.name, chat_id, exc_info=True)
+                return None
+
+        return await asyncio.to_thread(call)
+
+    async def fetch_merge_forward(self, message_id: str) -> list[SubMessage]:
+        """Sub-messages of a merge_forward, oldest first, without the parent. Raises on API errors."""
+
+        def call() -> list[SubMessage]:
+            resp = self._client.im.v1.message.get(GetMessageRequest.builder().message_id(message_id).build())
+            if not resp.success():
+                raise RuntimeError(f"message.get failed: {resp.code} {resp.msg}")
+            subs = []
+            for item in (resp.data.items if resp.data else None) or []:
+                if item.message_id == message_id:
+                    continue
+                sender = item.sender
+                who = (getattr(sender, "sender_name", None) or getattr(sender, "id", None) or "") if sender else ""
+                subs.append(SubMessage(
+                    message_id=item.message_id or "",
+                    msg_type=item.msg_type or "",
+                    content=(item.body.content if item.body else "") or "",
+                    create_time=int(item.create_time or 0),
+                    sender=who,
+                ))
+            return sorted(subs, key=lambda m: m.create_time)
+
+        return await asyncio.to_thread(call)
 
     async def download(self, message_id: str, att: Attachment, dest_dir: Path) -> Path:
         def call() -> Path:

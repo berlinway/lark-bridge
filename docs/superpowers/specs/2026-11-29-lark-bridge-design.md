@@ -91,3 +91,16 @@ Bot 的卡片以 `reply_in_thread` 回复首条消息，用户在话题里继续
 - **Follow-ups while a group thread is just starting:** the first message that @s the bot registers in memory in `_pending`, and is removed when the turn ends. An un-@'d follow-up from an allowlisted user that arrives while the chat is still being opened is let through because of `_pending`. It then waits on the thread lock, and once the first message has saved its mapping, it goes into the same chat.
 - **Group chatter doesn't touch SQLite:** `store.first_time()` moved after the "no @ and not an active thread, so ignore silently" check.
 - **media/ cleanup:** `media_retention_days` (default 7; <= 0 keeps everything). Runs at startup and every 6 hours. Deletes files by mtime, then removes empty folders.
+
+## Addendum 2026-12-01: more message types
+
+- `parse_content` adds:
+  - `share_chat`: becomes `[分享群聊 chat_id=…]`.
+  - `share_user`: becomes `[分享联系人 user_id=…]`.
+  - `interactive`: recursively takes the title plus text/plain_text/lark_md/markdown nodes. It handles both the card-schema shape and the message-API shape (elements as a two-level list), skips controls such as action/button, and removes duplicates.
+  - `merge_forward`: produces only the placeholder `[合并转发的聊天记录]`.
+- `_on_event` still only parses. It sets `Incoming.shared_chat_ids` and `Incoming.merge_forward` and makes no network calls.
+- `relay._gather_inputs` does all the extra API calls, each through `asyncio.to_thread`:
+  - `chat.get` fills in the group name and description. On failure it silently keeps just the chat_id.
+  - `message.get(merge_forward id)` returns the sub-messages. The parent is dropped and the rest are sorted by `create_time` ascending. Each one is parsed with `parse_content`, and the placeholder is replaced with `[time] sender: text`. Attachments in sub-messages go into `msg.attachments`; `Attachment.message_id` records the sub-message id, and downloads use that id. If expansion fails, the message is still delivered, with a note that expansion failed.
+- `fetch_quoted` goes through `extract_text` → `parse_content`, so quoted messages pick up the new types automatically.
